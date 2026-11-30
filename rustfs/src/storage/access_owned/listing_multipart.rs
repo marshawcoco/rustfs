@@ -25,6 +25,7 @@ use crate::auth::facts::AuthzTarget;
 use crate::error::ApiError;
 use crate::storage::authorization::*;
 use crate::storage::authorization_actions::list_parts_authorize_action;
+use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::options::destination_version_id;
 use crate::storage::storage_api::runtime_sources_consumer::{ServerContextSlot, runtime_sources};
 use rustfs_policy::policy::Args;
@@ -234,18 +235,34 @@ async fn prepare_table_data_plane_list_access<R: AuthorizationRequest + ?Sized>(
     bucket: &str,
     action: S3Action,
 ) -> S3Result<()> {
+    let (cred, is_owner) = {
+        let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+        (req_info.cred.clone(), req_info.is_owner)
+    };
+    let table_credential = match cred.as_ref() {
+        Some(credential) => parse_table_credential_binding(credential).inspect_err(|_| {
+            audit_request_denial(req, DenialAuditor::global(), "table_credential_invalid_claims", Action::S3Action(action));
+        })?,
+        None => None,
+    };
     if !table_bucket_enabled_for_data_plane(req, bucket).await? {
-        return Ok(());
+        return if table_credential.is_some() {
+            audit_request_denial(req, DenialAuditor::global(), "table_credential_scope_mismatch", Action::S3Action(action));
+            Err(S3Error::from(ApiError::access_denied()))
+        } else {
+            Ok(())
+        };
+    }
+    if let Some(binding) = table_credential
+        && !binding.matches_bucket(bucket)
+    {
+        audit_request_denial(req, DenialAuditor::global(), "table_credential_scope_mismatch", Action::S3Action(action));
+        return Err(S3Error::from(ApiError::access_denied()));
     }
     retain_table_bucket_publication_guard(req, bucket).await?;
     if !table_bucket_enabled_for_data_plane(req, bucket).await? {
         return Err(S3Error::from(ApiError::access_denied()));
     }
-
-    let (cred, is_owner) = {
-        let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
-        (req_info.cred.clone(), req_info.is_owner)
-    };
     let default_cred = rustfs_credentials::Credentials::default();
     let condition_cred = cred.as_ref().unwrap_or(&default_cred);
     let root_access_key = root_access_key();
@@ -272,12 +289,17 @@ async fn prepare_table_data_plane_list_access<R: AuthorizationRequest + ?Sized>(
         .and_then(|credential| credential.claims.as_ref())
         .unwrap_or(&default_claims);
     let mut resources = Vec::with_capacity(tables.len());
+    let mut matched_bound_table = false;
     for table in tables {
         let warehouse_object_prefix =
             crate::table_catalog::table_warehouse_object_prefix(&table).map_err(table_list_catalog_error)?;
         let resource = crate::table_catalog::table_data_plane_resource_from_entry(table.clone(), warehouse_object_prefix);
+        let bound_match = table_credential.is_none_or(|binding| binding.matches_resource(&resource));
+        if table_credential.is_some() && bound_match {
+            matched_bound_table = true;
+        }
         let allowed = match (cred.as_ref(), iam_store.as_ref()) {
-            (Some(credential), Some(iam_store)) => {
+            (Some(credential), Some(iam_store)) if bound_match => {
                 let resource_object = resource.catalog_resource_object();
                 iam_store
                     .is_allowed(&Args {
@@ -297,6 +319,15 @@ async fn prepare_table_data_plane_list_access<R: AuthorizationRequest + ?Sized>(
         };
         resources.push(TableDataPlaneListResource { resource, allowed });
     }
+    if table_credential.is_some() && !matched_bound_table {
+        audit_request_denial(
+            req,
+            DenialAuditor::global(),
+            "table_credential_resource_mismatch",
+            Action::S3Action(action),
+        );
+        return Err(S3Error::from(ApiError::access_denied()));
+    }
     resources.sort_by(|left, right| {
         left.resource
             .warehouse_object_prefix
@@ -315,6 +346,7 @@ async fn prepare_table_data_plane_list_access<R: AuthorizationRequest + ?Sized>(
         principal_fingerprint: table_list_principal_fingerprint(cred.as_ref(), is_owner),
         snapshot_fingerprint: table_list_snapshot_fingerprint(&resources),
         cursor_key: table_list_cursor_key(req)?,
+        restricted_to_table: table_credential.is_some(),
         resources,
     };
     req.install_table_list_access(access);

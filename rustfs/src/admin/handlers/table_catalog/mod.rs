@@ -955,12 +955,15 @@ impl TableCredentialIssuer for IamTableCredentialIssuer {
             serde_json::Value::String(base64_simd::URL_SAFE_NO_PAD.encode_to_string(&policy_buf)),
         );
         claims.insert(
-            "rustfs:table-bucket".to_string(),
+            crate::table_catalog::TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM.to_string(),
             serde_json::Value::String(request.entry.table_bucket.clone()),
         );
-        claims.insert("rustfs:table-id".to_string(), serde_json::Value::String(request.entry.table_id.clone()));
         claims.insert(
-            "rustfs:credential-scope-prefix".to_string(),
+            crate::table_catalog::TABLE_CREDENTIAL_TABLE_ID_CLAIM.to_string(),
+            serde_json::Value::String(request.entry.table_id.clone()),
+        );
+        claims.insert(
+            crate::table_catalog::TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM.to_string(),
             serde_json::Value::String(request.scope_prefix.clone()),
         );
 
@@ -1348,10 +1351,7 @@ async fn table_catalog_request_principal(req: &AdminRequest) -> S3Result<TableCa
     )
     .await?;
     // Storage credentials are a data-plane delegation, never a catalog identity.
-    if ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
-        .iter()
-        .any(|claim| credentials.claims_or_empty().contains_key(*claim))
-    {
+    if crate::table_catalog::table_credential_claims_present(credentials.claims_or_empty()) {
         return Err(S3Error::with_message(
             S3ErrorCode::AccessDenied,
             "table-scoped storage credentials cannot access the catalog control plane",

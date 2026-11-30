@@ -56,6 +56,20 @@ use crate::storage_api::table::{
     StorageObjectOptions as ObjectOptions, StorageObjectToDelete as ObjectToDelete, StoragePutObjReader as PutObjReader,
 };
 
+pub(crate) const TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM: &str = "rustfs:table-bucket";
+pub(crate) const TABLE_CREDENTIAL_TABLE_ID_CLAIM: &str = "rustfs:table-id";
+pub(crate) const TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM: &str = "rustfs:credential-scope-prefix";
+
+pub(crate) fn table_credential_claims_present(claims: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    [
+        TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM,
+        TABLE_CREDENTIAL_TABLE_ID_CLAIM,
+        TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM,
+    ]
+    .iter()
+    .any(|claim| claims.contains_key(*claim))
+}
+
 mod background;
 mod commit;
 mod error;

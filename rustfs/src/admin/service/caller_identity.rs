@@ -264,10 +264,7 @@ impl CallerIdentity {
             Some(CredentialMutationDenial::ServiceAccount)
         } else if federated {
             Some(CredentialMutationDenial::FederatedIdentity)
-        } else if ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
-            .iter()
-            .any(|claim| credentials.claims_or_empty().contains_key(*claim))
-        {
+        } else if crate::table_catalog::table_credential_claims_present(credentials.claims_or_empty()) {
             Some(CredentialMutationDenial::TableStorageSession)
         } else if restricted_session {
             Some(CredentialMutationDenial::RestrictedSession)

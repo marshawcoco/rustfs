@@ -86,6 +86,7 @@ pub(crate) struct TableDataPlaneListAccess {
     pub(crate) principal_fingerprint: String,
     pub(crate) snapshot_fingerprint: String,
     pub(crate) cursor_key: [u8; 32],
+    pub(crate) restricted_to_table: bool,
     pub(crate) resources: Vec<TableDataPlaneListResource>,
 }
 
@@ -143,6 +144,7 @@ impl TableDataPlaneListAccess {
             principal_fingerprint: "principal".to_owned(),
             snapshot_fingerprint: "snapshot".to_owned(),
             cursor_key: [0x42; 32],
+            restricted_to_table: false,
             resources: vec![
                 resource("table-id", "tables/table-id/", true),
                 resource("denied-id", "tables/zz-denied/", false),
@@ -157,7 +159,7 @@ impl TableDataPlaneListAccess {
         self.resources
             .iter()
             .find(|entry| object.starts_with(&entry.resource.warehouse_object_prefix))
-            .is_none_or(|entry| entry.allowed)
+            .map_or(!self.restricted_to_table, |entry| entry.allowed)
     }
 
     pub(crate) fn encode_cursor(
@@ -513,6 +515,95 @@ async fn table_data_plane_resource_for_authorization<R: AuthorizationRequest + ?
     table_data_plane_resource_for_request(req, bucket, object, table_bucket_enabled).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableCredentialBinding<'a> {
+    table_bucket: &'a str,
+    table_id: &'a str,
+    warehouse_object_prefix: &'a str,
+}
+
+impl TableCredentialBinding<'_> {
+    pub(crate) fn matches_bucket(self, bucket: &str) -> bool {
+        self.table_bucket == bucket
+    }
+
+    pub(crate) fn matches_bucket_and_prefix(self, bucket: &str, object: &str) -> bool {
+        self.table_bucket == bucket && object.starts_with(self.warehouse_object_prefix)
+    }
+
+    pub(crate) fn matches_resource(self, resource: &crate::table_catalog::TableDataPlaneResource) -> bool {
+        self.table_bucket == resource.table_bucket
+            && self.table_id == resource.table_id
+            && self.warehouse_object_prefix == resource.warehouse_object_prefix
+    }
+}
+
+fn table_credential_scope_parts(scope_prefix: &str) -> Option<(&str, &str)> {
+    let remainder = scope_prefix.strip_prefix("s3://")?;
+    let (bucket, object_prefix) = remainder.split_once('/')?;
+    if bucket.is_empty()
+        || !object_prefix.ends_with('/')
+        || crate::table_catalog::is_reserved_table_object_key(object_prefix)
+        || object_prefix.contains('\\')
+    {
+        return None;
+    }
+    let trimmed_prefix = object_prefix.strip_suffix('/')?;
+    if trimmed_prefix.is_empty()
+        || trimmed_prefix
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some((bucket, object_prefix))
+}
+
+pub(crate) fn parse_table_credential_binding(
+    credential: &rustfs_credentials::Credentials,
+) -> S3Result<Option<TableCredentialBinding<'_>>> {
+    let claims = credential.claims_or_empty();
+    if !crate::table_catalog::table_credential_claims_present(claims) {
+        return Ok(None);
+    }
+    if !credential.is_valid() || !credential.is_temp() {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    }
+
+    let Some(table_bucket) = claims
+        .get(crate::table_catalog::TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    };
+    let Some(table_id) = claims
+        .get(crate::table_catalog::TABLE_CREDENTIAL_TABLE_ID_CLAIM)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    };
+    let Some(scope_prefix) = claims
+        .get(crate::table_catalog::TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM)
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    };
+    let Some((scope_bucket, warehouse_object_prefix)) = table_credential_scope_parts(scope_prefix) else {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    };
+    if scope_bucket != table_bucket {
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    }
+
+    Ok(Some(TableCredentialBinding {
+        table_bucket,
+        table_id,
+        warehouse_object_prefix,
+    }))
+}
+
 /// Probe analysis retains trusted known-fact markers; real IAM and OPA evaluation use clean facts.
 pub(crate) struct TablePermissionConditions<'a> {
     pub(crate) evaluation: &'a HashMap<String, Vec<String>>,
@@ -528,7 +619,25 @@ pub(crate) async fn authorize_table_data_plane_if_needed<R: AuthorizationRequest
     is_owner: bool,
     conditions: TablePermissionConditions<'_>,
 ) -> S3Result<()> {
+    let table_credential = parse_table_credential_binding(cred).inspect_err(|_| {
+        audit_request_denial(req, DenialAuditor::global(), "table_credential_invalid_claims", action);
+    })?;
     let Some(admin_action) = table_data_plane_admin_action(action) else {
+        if let Some(binding) = table_credential {
+            let allowed_bucket_action = matches!(
+                action,
+                Action::S3Action(
+                    S3Action::GetBucketLocationAction
+                        | S3Action::ListBucketAction
+                        | S3Action::ListBucketVersionsAction
+                        | S3Action::ListBucketMultipartUploadsAction
+                )
+            );
+            if !allowed_bucket_action || !binding.matches_bucket(bucket) {
+                audit_request_denial(req, DenialAuditor::global(), "table_credential_scope_mismatch", action);
+                return Err(s3_error!(AccessDenied, "Access Denied"));
+            }
+        }
         return Ok(());
     };
     // A lockless cache bucket skips the publication fence that holds off a
@@ -544,8 +653,20 @@ pub(crate) async fn authorize_table_data_plane_if_needed<R: AuthorizationRequest
         table_bucket_enabled = table_bucket_enabled_for_data_plane(req, bucket).await?;
     }
     let Some(resource) = table_data_plane_resource_for_authorization(req, bucket, object, table_bucket_enabled).await? else {
+        if let Some(binding) = table_credential
+            && (!table_bucket_enabled || !binding.matches_bucket_and_prefix(bucket, object))
+        {
+            audit_request_denial(req, DenialAuditor::global(), "table_credential_scope_mismatch", action);
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
         return Ok(());
     };
+    if let Some(binding) = table_credential
+        && !binding.matches_resource(&resource)
+    {
+        audit_request_denial(req, DenialAuditor::global(), "table_credential_resource_mismatch", action);
+        return Err(s3_error!(AccessDenied, "Access Denied"));
+    }
     let iam_store = request_iam_store(req)?;
     let default_claims = HashMap::new();
     let claims = cred.claims.as_ref().unwrap_or(&default_claims);

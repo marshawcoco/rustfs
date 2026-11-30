@@ -64,6 +64,7 @@ pub(crate) fn table_list_access(bucket: &str) -> TableDataPlaneListAccess {
         principal_fingerprint: String::new(),
         snapshot_fingerprint: String::new(),
         cursor_key: [0; 32],
+        restricted_to_table: false,
         resources: Vec::new(),
     }
 }

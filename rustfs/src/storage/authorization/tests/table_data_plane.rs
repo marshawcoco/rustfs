@@ -74,6 +74,7 @@ fn table_list_access(allowed: bool) -> TableDataPlaneListAccess {
         principal_fingerprint: "principal".to_string(),
         snapshot_fingerprint: "snapshot".to_string(),
         cursor_key: [0x42; 32],
+        restricted_to_table: false,
         resources: vec![TableDataPlaneListResource {
             resource: crate::table_catalog::TableDataPlaneResource {
                 table_bucket: "analytics".to_string(),
@@ -531,4 +532,649 @@ async fn table_data_plane_request_reuses_absence_while_bucket_publication_guard_
         .await
         .expect("publication should continue after the request releases its bucket guard")
         .expect("publication task should join");
+}
+
+fn test_table_credential(bucket: &str, table_id: &str, scope_prefix: &str) -> rustfs_credentials::Credentials {
+    rustfs_credentials::Credentials {
+        access_key: "temp-access-key".to_string(),
+        secret_key: "temp-secret-key".to_string(),
+        session_token: "temp-session-token".to_string(),
+        expiration: Some(time::OffsetDateTime::now_utc() + time::Duration::minutes(5)),
+        status: "Active".to_string(),
+        parent_user: "catalog-user".to_string(),
+        groups: None,
+        claims: Some(std::collections::HashMap::from([
+            (
+                crate::table_catalog::TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM.to_string(),
+                serde_json::Value::String(bucket.to_string()),
+            ),
+            (
+                crate::table_catalog::TABLE_CREDENTIAL_TABLE_ID_CLAIM.to_string(),
+                serde_json::Value::String(table_id.to_string()),
+            ),
+            (
+                crate::table_catalog::TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM.to_string(),
+                serde_json::Value::String(scope_prefix.to_string()),
+            ),
+        ])),
+        name: None,
+        description: None,
+    }
+}
+
+#[test]
+fn table_storage_credentials_match_only_bound_table_identity_and_prefix() {
+    let resource = crate::table_catalog::TableDataPlaneResource {
+        table_bucket: "analytics".to_string(),
+        namespace: "sales".to_string(),
+        table: "orders".to_string(),
+        table_id: "table-1".to_string(),
+        warehouse_object_prefix: "tables/orders/".to_string(),
+    };
+    let matching = test_table_credential("analytics", "table-1", "s3://analytics/tables/orders/");
+    let binding = crate::storage::authorization::parse_table_credential_binding(&matching)
+        .expect("valid table claims")
+        .expect("table credential binding");
+    assert!(binding.matches_resource(&resource));
+
+    let recreated = crate::table_catalog::TableDataPlaneResource {
+        table_id: "table-2".to_string(),
+        ..resource.clone()
+    };
+    assert!(!binding.matches_resource(&recreated));
+
+    let moved_prefix = crate::table_catalog::TableDataPlaneResource {
+        warehouse_object_prefix: "tables/orders-v2/".to_string(),
+        ..resource.clone()
+    };
+    assert!(!binding.matches_resource(&moved_prefix));
+
+    let other_bucket = crate::table_catalog::TableDataPlaneResource {
+        table_bucket: "other-bucket".to_string(),
+        ..resource
+    };
+    assert!(!binding.matches_resource(&other_bucket));
+}
+
+#[test]
+fn table_storage_credentials_malformed_claims_fail_closed_without_affecting_ordinary_credentials() {
+    let ordinary = rustfs_credentials::Credentials {
+        access_key: "ordinary".to_string(),
+        secret_key: "ordinary-secret".to_string(),
+        status: "Active".to_string(),
+        ..Default::default()
+    };
+    assert!(
+        crate::storage::authorization::parse_table_credential_binding(&ordinary)
+            .expect("ordinary credential")
+            .is_none()
+    );
+
+    let mut missing_table_id = test_table_credential("analytics", "table-1", "s3://analytics/tables/orders/");
+    missing_table_id
+        .claims
+        .as_mut()
+        .expect("claims")
+        .remove(crate::table_catalog::TABLE_CREDENTIAL_TABLE_ID_CLAIM);
+    assert!(crate::storage::authorization::parse_table_credential_binding(&missing_table_id).is_err());
+
+    let mut static_with_table_claims = test_table_credential("analytics", "table-1", "s3://analytics/tables/orders/");
+    static_with_table_claims.session_token.clear();
+    assert!(crate::storage::authorization::parse_table_credential_binding(&static_with_table_claims).is_err());
+}
+
+#[test]
+fn table_storage_credentials_scope_must_be_canonical_and_bound_to_claimed_bucket() {
+    for invalid_scope in [
+        "s3://analytics/tables/orders",
+        "s3://analytics/",
+        "s3://analytics//tables/orders/",
+        "s3://analytics/tables//orders/",
+        "s3://analytics/tables/./orders/",
+        "s3://analytics/tables/../orders/",
+        "s3://analytics/tables\\orders/",
+        "s3://analytics/.rustfs-table/warehouses/default/",
+        "s3://other-bucket/tables/orders/",
+    ] {
+        let credential = test_table_credential("analytics", "table-1", invalid_scope);
+        assert!(
+            crate::storage::authorization::parse_table_credential_binding(&credential).is_err(),
+            "invalid scope must be rejected: {invalid_scope}"
+        );
+    }
+}
+
+#[test]
+fn table_storage_credentials_restricted_list_hides_objects_outside_bound_table() {
+    let mut restricted = table_list_access(true);
+    restricted.restricted_to_table = true;
+    assert!(restricted.allows_object("tables/table-id/data/file.parquet"));
+    assert!(!restricted.allows_object("ordinary/file.txt"));
+    assert!(!restricted.allows_object("tables/other-table/data/file.parquet"));
+}
+
+#[test]
+#[serial]
+fn table_storage_credentials_reject_recreated_table_across_data_plane_operations() {
+    crate::app::gating_test_env::run_large_stack_test("table-storage-credentials-recreated-table", || async {
+        use crate::storage::access_owned::listing_multipart::{
+            CreateMultipartAuthorization, authorize_abort_multipart_upload, authorize_create_multipart_upload,
+            authorize_list_objects_v2, authorize_list_parts,
+        };
+        use crate::storage::access_owned::object_commit::{CopyObjectAuthorization, authorize_copy_object};
+        use crate::storage::access_owned::object_misc::authorize_delete_object;
+        use crate::storage::access_owned::object_read::{authorize_get_object, authorize_head_object};
+        use crate::storage::access_owned::object_write::{PutObjectAuthorization, authorize_put_object};
+        use crate::storage::authorization::authorize_bucket_request;
+        use crate::storage::authorization::tests::fixture::TestKms;
+        use crate::storage::req_info::ReqInfo;
+        use crate::storage::storage_api::runtime_sources_consumer::{AppContext, IamInterface, ServerContextSlot};
+        use crate::table_catalog::{
+            ConfiguredTableCatalogStore, Namespace, TABLE_BUCKET_CATALOG_TYPE, TABLE_CATALOG_ENTRY_VERSION, TableBucketEntry,
+            TableCatalogBackingMode, TableCatalogEntryState, TableCatalogStore as _, TableEntry, synthetic_namespace_entry,
+            table_bucket_marker_json,
+        };
+        use rustfs_iam::store::Store as _;
+        use rustfs_iam::store::object::ObjectStore;
+        use rustfs_iam::sys::{IamSys, SESSION_POLICY_NAME};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::auth::get_new_credentials_with_metadata;
+        use std::collections::HashMap;
+        use time::OffsetDateTime;
+
+        struct ReadyIam(Arc<IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<IamSys<ObjectStore>> {
+                self.0.clone()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        let (_temp_dir, _disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        iam.create_user(
+            "table-writer",
+            &AddOrUpdateUserReq {
+                secret_key: "table-writer-secret".to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create user");
+        let regular_user = iam.get_user("table-writer").await.expect("load user").credentials;
+        let regular_parent = rustfs_credentials::Credentials {
+            access_key: "table-writer".to_string(),
+            secret_key: "table-writer-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        };
+        let default_root_cred = rustfs_credentials::Credentials {
+            access_key: "root-admin-key".to_string(),
+            secret_key: "root-admin-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        };
+
+        let bucket = "analytics-recreated-auth";
+        let other_bucket = "tenant-other-bucket";
+        for name in [bucket, other_bucket] {
+            store
+                .make_bucket(name, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            store
+                .update_bucket_metadata_config(
+                    name,
+                    crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_TABLE_CONFIG,
+                    table_bucket_marker_json().expect("table bucket marker"),
+                )
+                .await
+                .expect("enable table bucket marker");
+        }
+
+        let full_table_policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "s3:GetObject",
+                        "s3:PutObject",
+                        "s3:DeleteObject",
+                        "s3:AbortMultipartUpload",
+                        "s3:ListMultipartUploadParts",
+                        "s3:ListBucket",
+                        "s3:ListBucketMultipartUploads",
+                        "s3:GetBucketLocation",
+                        "s3:DeleteBucket"
+                    ],
+                    "Resource": [
+                        format!("arn:aws:s3:::{bucket}"),
+                        format!("arn:aws:s3:::{bucket}/*"),
+                        format!("arn:aws:s3:::{other_bucket}"),
+                        format!("arn:aws:s3:::{other_bucket}/*")
+                    ]
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "admin:GetTableMetadata",
+                        "admin:SetTableMetadata"
+                    ],
+                    "Resource": [
+                        format!("arn:aws:s3:::{bucket}/namespaces/sales/tables/*"),
+                        format!("arn:aws:s3:::{other_bucket}/namespaces/sales/tables/*")
+                    ]
+                }
+            ]
+        });
+        iam.set_policy(
+            "table-writer-policy",
+            rustfs_policy::policy::Policy::parse_config(&serde_json::to_vec(&full_table_policy).expect("policy bytes"))
+                .expect("parse policy"),
+        )
+        .await
+        .expect("store policy");
+        iam.policy_db_set("table-writer", rustfs_iam::store::UserType::Reg, false, "table-writer-policy")
+            .await
+            .expect("attach policy");
+
+        let app_ctx = Arc::new(AppContext::new(
+            Arc::clone(&store),
+            Arc::new(ReadyIam(Arc::clone(&iam))),
+            Arc::new(TestKms),
+        ));
+        let _ = app_ctx.publish_action_credentials(default_root_cred.clone());
+        let root_cred = app_ctx.action_credentials().get().unwrap_or(default_root_cred);
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app_ctx));
+
+        let seed_req = request(Method::GET).server_context(&slot).build();
+        let backend = table_catalog_backend_for_data_plane(&seed_req).expect("catalog backend");
+        let catalog = ConfiguredTableCatalogStore::new_for_test(backend, TableCatalogBackingMode::ObjectBacked);
+        let sales_ns = Namespace::parse("sales").expect("parse namespace");
+        for name in [bucket, other_bucket] {
+            catalog
+                .put_table_bucket(TableBucketEntry {
+                    vector_bucket_binding: None,
+                    version: TABLE_CATALOG_ENTRY_VERSION,
+                    table_bucket: name.to_string(),
+                    catalog_type: TABLE_BUCKET_CATALOG_TYPE.to_string(),
+                    warehouse_root: format!("s3://{name}/"),
+                    state: TableCatalogEntryState::Active,
+                    properties: Default::default(),
+                    active_rename_id: None,
+                    created_at: None,
+                    updated_at: None,
+                })
+                .await
+                .expect("put table bucket");
+            catalog
+                .create_namespace(synthetic_namespace_entry(name, &sales_ns))
+                .await
+                .expect("create namespace");
+        }
+
+        let shared_warehouse = format!("s3://{bucket}/tables/shared-orders");
+        let shared_prefix = format!("s3://{bucket}/tables/shared-orders/");
+        let object_key = "tables/shared-orders/data/part-00000.parquet";
+        let copy_dest_key = "tables/shared-orders/data/copied-00000.parquet";
+        let staging_key = "tables/shared-orders/data/source-00000.parquet";
+        let other_table_key = "tables/other-orders/data/part-00000.parquet";
+        let ordinary_key = "ordinary/file.txt";
+        let old_metadata_key = ".rustfs-table/warehouses/default/namespaces/sales/tables/orders/metadata/00001-old.metadata.json";
+        let new_metadata_key = ".rustfs-table/warehouses/default/namespaces/sales/tables/orders/metadata/00001-new.metadata.json";
+
+        let make_table_entry =
+            |target_bucket: &str, table: &str, table_id: &str, warehouse_location: &str, version_token: &str| TableEntry {
+                vector_head_binding: None,
+                vector_index_definition: None,
+                vector_maintenance_binding: None,
+                version: TABLE_CATALOG_ENTRY_VERSION,
+                table_bucket: target_bucket.to_string(),
+                namespace: "sales".to_string(),
+                table: table.to_string(),
+                table_id: table_id.to_string(),
+                table_uuid: table_id.to_string(),
+                format: "ICEBERG".to_string(),
+                format_version: 2,
+                warehouse_location: warehouse_location.to_string(),
+                metadata_location: format!(
+                    ".rustfs-table/warehouses/default/namespaces/sales/tables/{table}/metadata/{version_token}.metadata.json"
+                ),
+                version_token: version_token.to_string(),
+                generation: 1,
+                state: TableCatalogEntryState::Active,
+                properties: Default::default(),
+                created_at: None,
+                updated_at: None,
+            };
+
+        let old_table_id = "11111111-1111-1111-1111-111111111111";
+        let new_table_id = "22222222-2222-2222-2222-222222222222";
+        catalog
+            .create_table(make_table_entry(bucket, "orders", old_table_id, &shared_warehouse, "00001-old"))
+            .await
+            .expect("create old table");
+        catalog
+            .create_table(make_table_entry(
+                bucket,
+                "other_orders",
+                "33333333-3333-3333-3333-333333333333",
+                &format!("s3://{bucket}/tables/other-orders"),
+                "00001-other",
+            ))
+            .await
+            .expect("create sibling table");
+        catalog
+            .create_table(make_table_entry(
+                other_bucket,
+                "orders",
+                "44444444-4444-4444-4444-444444444444",
+                &format!("s3://{other_bucket}/tables/shared-orders"),
+                "00001-tenant",
+            ))
+            .await
+            .expect("create cross-tenant table");
+
+        let issue_session = |parent: &rustfs_credentials::Credentials, table_id: Option<&str>, scope_prefix: Option<&str>| {
+            let iam = Arc::clone(&iam);
+            let parent = parent.clone();
+            let signing_secret = root_cred.secret_key.clone();
+            let full_table_policy = full_table_policy.clone();
+            let table_id = table_id.map(str::to_owned);
+            let scope_prefix = scope_prefix.map(str::to_owned);
+            async move {
+                let policy_buf = serde_json::to_vec(&full_table_policy).expect("serialize session policy");
+                let expiration = OffsetDateTime::now_utc() + time::Duration::minutes(10);
+                let mut claims = HashMap::from([
+                    (
+                        "exp".to_string(),
+                        serde_json::Value::Number(serde_json::Number::from(expiration.unix_timestamp())),
+                    ),
+                    ("parent".to_string(), serde_json::Value::String(parent.access_key.clone())),
+                    (
+                        SESSION_POLICY_NAME.to_string(),
+                        serde_json::Value::String(base64_simd::URL_SAFE_NO_PAD.encode_to_string(&policy_buf)),
+                    ),
+                ]);
+                if let (Some(table_id), Some(scope_prefix)) = (table_id, scope_prefix) {
+                    claims.insert(
+                        crate::table_catalog::TABLE_CREDENTIAL_TABLE_BUCKET_CLAIM.to_string(),
+                        serde_json::Value::String(bucket.to_string()),
+                    );
+                    claims.insert(
+                        crate::table_catalog::TABLE_CREDENTIAL_TABLE_ID_CLAIM.to_string(),
+                        serde_json::Value::String(table_id),
+                    );
+                    claims.insert(
+                        crate::table_catalog::TABLE_CREDENTIAL_SCOPE_PREFIX_CLAIM.to_string(),
+                        serde_json::Value::String(scope_prefix),
+                    );
+                }
+                let mut cred = get_new_credentials_with_metadata(&claims, &signing_secret).expect("generate temp credential");
+                cred.parent_user = parent.access_key.clone();
+                iam.set_temp_user_from_parent(&cred, &parent)
+                    .await
+                    .expect("register temp credential");
+                cred
+            }
+        };
+
+        let old_cred = issue_session(&regular_parent, Some(old_table_id), Some(&shared_prefix)).await;
+        let old_root_vended_cred = issue_session(&root_cred, Some(old_table_id), Some(&shared_prefix)).await;
+        let ordinary_sts = issue_session(&regular_parent, None, None).await;
+
+        let build_env = |method: Method, cred: &rustfs_credentials::Credentials, is_owner: bool| {
+            request(method)
+                .server_context(&slot)
+                .extension(ReqInfo {
+                    cred: Some(cred.clone()),
+                    is_owner,
+                    ..Default::default()
+                })
+                .build()
+        };
+
+        let check_all_ops = |cred: rustfs_credentials::Credentials, is_owner: bool, metadata_key: &'static str| {
+            let slot = Arc::clone(&slot);
+            async move {
+                let mut get_req = build_env(Method::GET, &cred, is_owner);
+                let get_res = authorize_get_object(&slot, &mut get_req, bucket, object_key, None).await;
+
+                let mut get_meta_req = build_env(Method::GET, &cred, is_owner);
+                let get_meta_res = authorize_get_object(&slot, &mut get_meta_req, bucket, metadata_key, None).await;
+
+                let mut head_req = build_env(Method::HEAD, &cred, is_owner);
+                let head_res = authorize_head_object(&slot, &mut head_req, bucket, object_key, None).await;
+
+                let mut put_req = build_env(Method::PUT, &cred, is_owner);
+                let put_res = authorize_put_object(
+                    &mut put_req,
+                    &slot,
+                    PutObjectAuthorization {
+                        bucket,
+                        key: object_key,
+                        version_id: None,
+                        retain_until: None,
+                        specific_etag: false,
+                        legal_hold: false,
+                        retention: false,
+                        post: false,
+                    },
+                    |_| Ok(()),
+                )
+                .await;
+
+                let mut delete_req = build_env(Method::DELETE, &cred, is_owner);
+                let delete_res = authorize_delete_object(&slot, &mut delete_req, bucket, object_key, None).await;
+
+                let mut copy_req = build_env(Method::PUT, &cred, is_owner);
+                let copy_res = authorize_copy_object(
+                    &mut copy_req,
+                    &slot,
+                    CopyObjectAuthorization {
+                        bucket,
+                        key: copy_dest_key,
+                        source: Some(CopySourceObject {
+                            bucket,
+                            key: staging_key,
+                            version_id: None,
+                        }),
+                        query_version: None,
+                        tagging: None,
+                        tagging_directive: None,
+                        retain_until: None,
+                        legal_hold: false,
+                        retention: false,
+                    },
+                )
+                .await;
+
+                let mut create_mpu_req = build_env(Method::POST, &cred, is_owner);
+                let create_mpu_res = authorize_create_multipart_upload(
+                    &slot,
+                    &mut create_mpu_req,
+                    CreateMultipartAuthorization {
+                        bucket,
+                        key: object_key,
+                        query_version: None,
+                        retain_until: None,
+                        legal_hold_present: false,
+                        retention_present: false,
+                    },
+                )
+                .await;
+
+                let mut upload_part_req = build_env(Method::PUT, &cred, is_owner);
+                let upload_part_res = authorize_upload_part(&mut upload_part_req, &slot, bucket, object_key).await;
+
+                let mut upload_part_copy_req = build_env(Method::PUT, &cred, is_owner);
+                let upload_part_copy_res = authorize_upload_part_copy(
+                    &mut upload_part_copy_req,
+                    &slot,
+                    bucket,
+                    object_key,
+                    Some(CopySourceObject {
+                        bucket,
+                        key: staging_key,
+                        version_id: None,
+                    }),
+                )
+                .await;
+
+                let mut list_parts_req = build_env(Method::GET, &cred, is_owner);
+                let list_parts_res = authorize_list_parts(&slot, &mut list_parts_req, bucket, object_key).await;
+
+                let mut complete_mpu_req = build_env(Method::POST, &cred, is_owner);
+                let complete_mpu_res =
+                    authorize_complete_multipart_upload(&mut complete_mpu_req, &slot, bucket, object_key, false).await;
+
+                let mut abort_mpu_req = build_env(Method::DELETE, &cred, is_owner);
+                let abort_mpu_res = authorize_abort_multipart_upload(&slot, &mut abort_mpu_req, bucket, object_key).await;
+
+                let mut list_req = build_env(Method::GET, &cred, is_owner);
+                let list_res = authorize_list_objects_v2(&slot, &mut list_req, bucket).await;
+
+                (
+                    [
+                        ("GetObject", get_res),
+                        ("GetMetadataObject", get_meta_res),
+                        ("HeadObject", head_res),
+                        ("PutObject", put_res),
+                        ("DeleteObject", delete_res),
+                        ("CopyObject", copy_res),
+                        ("CreateMultipartUpload", create_mpu_res),
+                        ("UploadPart", upload_part_res),
+                        ("UploadPartCopy", upload_part_copy_res),
+                        ("ListParts", list_parts_res),
+                        ("CompleteMultipartUpload", complete_mpu_res),
+                        ("AbortMultipartUpload", abort_mpu_res),
+                        ("ListObjectsV2", list_res),
+                    ],
+                    list_req,
+                )
+            }
+        };
+
+        let (active_ops, active_list_req) = check_all_ops(old_cred.clone(), false, old_metadata_key).await;
+        for (op, res) in active_ops {
+            res.unwrap_or_else(|err| panic!("old session should succeed on active old table for {op}: {err:?}"));
+        }
+        let active_list_access = active_list_req
+            .table_list_access()
+            .expect("table list access should be installed");
+        assert!(active_list_access.allows_object(object_key));
+        assert!(!active_list_access.allows_object(other_table_key));
+        assert!(!active_list_access.allows_object(ordinary_key));
+
+        let mut bound_loc_req = build_env(Method::GET, &old_cred, false);
+        authorize_bucket_request(&mut bound_loc_req, bucket, Action::S3Action(S3Action::GetBucketLocationAction))
+            .await
+            .expect("old session should allow GetBucketLocation on its bound bucket");
+
+        let mut other_loc_req = build_env(Method::GET, &old_cred, false);
+        assert_eq!(
+            authorize_bucket_request(&mut other_loc_req, other_bucket, Action::S3Action(S3Action::GetBucketLocationAction),)
+                .await
+                .expect_err("table session must reject GetBucketLocation on another bucket")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+
+        let mut delete_bucket_req = build_env(Method::DELETE, &old_cred, false);
+        assert_eq!(
+            authorize_bucket_request(&mut delete_bucket_req, bucket, Action::S3Action(S3Action::DeleteBucketAction))
+                .await
+                .expect_err("table session must reject bucket mutation actions")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+
+        for (target_bucket, target_key) in [(bucket, other_table_key), (bucket, ordinary_key), (other_bucket, object_key)] {
+            let mut cross_get = build_env(Method::GET, &old_cred, false);
+            let err = authorize_get_object(&slot, &mut cross_get, target_bucket, target_key, None)
+                .await
+                .expect_err("table session must reject sibling, ordinary, and cross-tenant objects");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        }
+
+        catalog.drop_table(bucket, "sales", "orders").await.expect("drop old table");
+        catalog
+            .create_table(make_table_entry(bucket, "orders", new_table_id, &shared_warehouse, "00001-new"))
+            .await
+            .expect("recreate table at same warehouse");
+        let new_cred = issue_session(&regular_parent, Some(new_table_id), Some(&shared_prefix)).await;
+        assert!(old_cred.is_valid(), "old session must still be unexpired during probe");
+
+        for (label, stale_cred, is_owner) in [
+            ("user-parented old session", old_cred.clone(), false),
+            ("root-parented old session", old_root_vended_cred.clone(), true),
+        ] {
+            let (stale_ops, _) = check_all_ops(stale_cred, is_owner, new_metadata_key).await;
+            for (op, res) in stale_ops {
+                let err = res.expect_err(&format!("{label} must be denied on recreated table for {op}"));
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "unexpected error code for {label} {op}");
+            }
+        }
+
+        let mut copy_from_recreated = build_env(Method::PUT, &old_cred, false);
+        assert_eq!(
+            authorize_copy_object(
+                &mut copy_from_recreated,
+                &slot,
+                CopyObjectAuthorization {
+                    bucket,
+                    key: other_table_key,
+                    source: Some(CopySourceObject {
+                        bucket,
+                        key: object_key,
+                        version_id: None,
+                    }),
+                    query_version: None,
+                    tagging: None,
+                    tagging_directive: None,
+                    retain_until: None,
+                    legal_hold: false,
+                    retention: false,
+                },
+            )
+            .await
+            .expect_err("old session must not copy from recreated table")
+            .code(),
+            &S3ErrorCode::AccessDenied
+        );
+
+        for (label, cred, is_owner) in [
+            ("new session", new_cred.clone(), false),
+            ("ordinary user", regular_user.clone(), false),
+            ("ordinary STS session", ordinary_sts.clone(), false),
+            ("root owner", root_cred.clone(), true),
+        ] {
+            let (ops, _) = check_all_ops(cred, is_owner, new_metadata_key).await;
+            for (op, res) in ops {
+                res.unwrap_or_else(|err| panic!("{label} should succeed on recreated table for {op}: {err:?}"));
+            }
+        }
+
+        let current = catalog
+            .load_table(bucket, "sales", "orders")
+            .await
+            .expect("load recreated table")
+            .expect("recreated table must exist");
+        assert_eq!(current.table_id, new_table_id);
+        assert_eq!(current.version_token, "00001-new");
+        assert_eq!(current.generation, 1);
+        assert_eq!(current.metadata_location, new_metadata_key);
+    });
 }
